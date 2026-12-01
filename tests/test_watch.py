@@ -88,13 +88,20 @@ class ReminderTests(unittest.TestCase):
 
 class BreakerTests(unittest.TestCase):
     ON = {"regime": "RISK_ON", "proxy": "CNX1.L", "trip_level": 120329.0, "latest_close": 120130.0,
-          "trip_distance_pct": 0.2, "sma_months": 10}
+          "trip_distance_pct": 0.2, "sma_months": 10, "confirm_months": 1}
+    WATCH = {"regime": "RISK_WATCH", "proxy": "CNX1.L", "trip_level": 121740.0, "latest_close": 119340.0,
+             "trip_distance_pct": 2.0, "sma_months": 10, "confirm_months": 2, "consecutive_below_months": 1}
 
     def test_below_the_line_is_a_heads_up_not_an_action(self):
         a = watch.breaker_alerts(self.ON, TUE_0907, "cut satellites to 20% of the household")
         self.assertEqual([x["key"] for x in a], ["breaker_below|2026-11-03"])
         self.assertEqual(a[0]["level"], "warning")
         self.assertIn("Mon 30 Nov", a[0]["lines"][0])
+        on2 = dict(self.ON, confirm_months=2)
+        self.assertEqual(watch.breaker_alerts(on2, TUE_0907, "cut"), [])
+        w = watch.breaker_alerts(self.WATCH, at(2026, 12, 1, 9, 7), "cut satellites to 20% of the household")
+        self.assertEqual([x["key"] for x in w], ["breaker_below|2026-12-01"])
+        self.assertIn("Month 2 watch", w[0]["title"])
         above = dict(self.ON, latest_close=122000.0, trip_distance_pct=-1.4)
         self.assertEqual(watch.breaker_alerts(above, TUE_0907, ""), [])
 

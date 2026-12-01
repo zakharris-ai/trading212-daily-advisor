@@ -2027,10 +2027,19 @@ class TestCrashProtectionUpgrade(EngineTestCase):
         crash_now[crash_now.index >= "2026-11-01"] = 50.0  # an intra-month crash cannot flip the monthly signal
         self.assertEqual(se.tech_regime_from_closes(crash_now, as_of=date(2026, 11, 20))["regime"], se.REGIME_RISK_ON)
         down = up.copy()
-        down[down.index >= "2026-09-01"] = 120.0  # September + October closed far below the 10-month average
+        down[down.index >= "2026-09-01"] = 120.0  # September + October (2 consecutive months) below 10-month average
         off = se.tech_regime_from_closes(down, as_of=date(2026, 11, 20))
         self.assertEqual(off["regime"], se.REGIME_RISK_OFF)
         self.assertEqual(off["months_in_regime"], 2)
+        self.assertEqual(off["consecutive_below_months"], 2)
+        one_below = up.copy()
+        one_below[one_below.index >= "2026-10-01"] = 120.0
+        watch_sig = se.tech_regime_from_closes(one_below, as_of=date(2026, 11, 20))
+        self.assertEqual(watch_sig["regime"], se.REGIME_RISK_WATCH)
+        self.assertEqual(watch_sig["consecutive_below_months"], 1)
+        self.assertEqual(watch_sig["confirm_months"], 2)
+        imm_sig = se.tech_regime_from_closes(one_below, as_of=date(2026, 11, 20), confirm_months=1)
+        self.assertEqual(imm_sig["regime"], se.REGIME_RISK_OFF)
         self.assertEqual(se.tech_regime_from_closes(up.iloc[:50], as_of=date(2026, 11, 20))["regime"], se.REGIME_UNKNOWN)
 
     # ---- crisis alpha annualisation ----------------------------------------------------------------------------
@@ -2146,11 +2155,63 @@ class TestCrashProtectionUpgrade(EngineTestCase):
         cb = [s for s in plan["sell_orders"] if s["order_reason"] == "circuit_breaker"]
         self.assertEqual([s["ticker"] for s in cb][:3], ["PLTR", "SMGB.L", "MSFT"])
         self.assertAlmostEqual(sum(s["estimated_gbp"] for s in cb), 50000.0, delta=1.0)
-        self.assertTrue(all(b["ticker"] not in ("META", "VWRP.L") for b in plan["buy_orders"]))  # parked / blocked
-        self.assertEqual(plan["household_allocation"]["by_bucket_gbp"]["core"], 0.0)
-        self.assertTrue(any("circuit-breaker" in n for n in plan["household_allocation"]["notes"]))
+        self.assertTrue(all(b["ticker"] != "META" for b in plan["buy_orders"]))
+        self.assertTrue(any(b["ticker"] == "VWRP.L" for b in plan["buy_orders"]))
         tldr = se.generate_tldr_summary({"Main": {"rebalancing_plan": plan, "cash": {}}})["Main"]
         self.assertTrue(any("circuit-breaker" in s["instruction"] for s in tldr["sells_to_place"]))
+
+    def test_circuit_breaker_ranks_tech_strictly_ahead_of_overcap_non_tech(self):
+        book = [
+            make_analysis("V", 16000.0, macro_cluster="Financials & Payment Rails", account="Main"),
+            make_analysis("AAPL", 8000.0, macro_cluster="Consumer & Digital Platforms", account="Main"),
+            make_analysis("CRWD", 4000.0, macro_cluster="Enterprise Cloud & Software", account="Main"),
+            make_analysis("LLY", 12000.0, macro_cluster="Healthcare & Biopharma", account="Main"),
+            make_analysis("VWRP.L", 60000.0, macro_cluster="Diversified Index Core", account="Main"),
+        ]
+        hh = {"basis_gbp": 100000.0, "band_pp": 5.0, "targets": dict(self.TARGETS_55),
+              "values_gbp": {"core": 60000.0, "satellite": 40000.0, "defensive": 0.0}}
+        g = self._glide_custom(se.REGIME_RISK_OFF, self.off_day, hh, book=book, risk_off_satellite_pct=0.20)
+        sold = [p["ticker"] for p in g["proposals"]]
+        self.assertEqual(sold[:2], ["AAPL", "CRWD"])
+
+    def test_risk_watch_blocks_new_tech_buys_without_triggering_emergency_sells(self):
+        cfg = dict(self.allocation_cfg, targets=dict(self.TARGETS_55), rebalance_policy="active", risk_off_satellite_pct=0.20)
+        book = [
+            make_analysis("SMGB.L", 25000.0, macro_cluster="AI Hardware & Semiconductors", account="Main"),
+            make_analysis("PLTR", 25000.0, macro_cluster="Enterprise Cloud & Software", account="Main"),
+            make_analysis("VWRP.L", 50000.0, macro_cluster="Diversified Index Core", account="Main"),
+        ]
+        hh = self._household_55(sat=50000.0)
+        gc = {"tech_regime": {"regime": se.REGIME_RISK_WATCH, "sma_months": 10, "confirm_months": 2,
+                              "consecutive_below_months": 1, "pct_vs_sma": -0.9},
+              "household_mix": dict(hh, ledger={"core": 0.0, "satellite": 0.0, "gold": 0.0, "short_gilts": 0.0, "big_tech_gbp": 0.0})}
+        nvda = make_analysis("NVDA", 0.0, conviction_score=95, is_new_addition=True, macro_cluster="AI Hardware & Semiconductors")
+        with mock.patch.object(config, "ALLOCATION_CONFIG", cfg, create=True), \
+             mock.patch.object(config, "ACCOUNT_WRAPPERS", {"Main": "ISA"}, create=True):
+            plan = self.plan(book, cash=8000.0, opps=[nvda], account_name="Main", global_context=gc,
+                             instrument_universe=bucket_universe(), as_of=self.buy_day)
+        self.assertEqual([s for s in plan["sell_orders"] if s.get("order_reason") == "circuit_breaker"], [])
+        self.assertTrue(all(b["ticker"] != "NVDA" for b in plan["buy_orders"]))
+
+    def test_active_circuit_breaker_parks_new_satellite_money_in_cash(self):
+        cfg = dict(self.allocation_cfg, targets=dict(self.TARGETS_55), rebalance_policy="active", risk_off_satellite_pct=0.20)
+        book = [
+            make_analysis("V", 20000.0, macro_cluster="Financials & Payment Rails", account="Main"),
+            make_analysis("VWRP.L", 70000.0, macro_cluster="Diversified Index Core", account="Main"),
+            make_analysis("SGLN.L", 10000.0, macro_cluster="Uncorrelated Crash Hedge & Gold", account="Main"),
+        ]
+        hh = {"basis_gbp": 100000.0, "band_pp": 5.0, "targets": dict(self.TARGETS_55),
+              "values_gbp": {"core": 70000.0, "satellite": 20000.0, "defensive": 10000.0}}
+        gc = {"tech_regime": {"regime": se.REGIME_RISK_OFF, "sma_months": 10, "pct_vs_sma": -4.0},
+              "household_mix": dict(hh, ledger={"core": 0.0, "satellite": 0.0, "gold": 0.0, "short_gilts": 0.0, "big_tech_gbp": 0.0})}
+        cost = make_analysis("COST", 0.0, conviction_score=95, is_new_addition=True, macro_cluster="Defensive Ballast & Value")
+        with mock.patch.object(config, "ALLOCATION_CONFIG", cfg, create=True), \
+             mock.patch.object(config, "ACCOUNT_WRAPPERS", {"Main": "ISA"}, create=True):
+            plan = self.plan(book, cash=8000.0, opps=[cost], account_name="Main", global_context=gc,
+                             instrument_universe=bucket_universe(), as_of=self.buy_day)
+        self.assertEqual(plan["household_allocation"]["by_bucket_gbp"]["satellite"], 0.0)
+        self.assertEqual(plan["buy_orders"], [])
+        self.assertTrue(any("new satellite money waits in cash" in n for n in plan["household_allocation"]["notes"]))
 
     # ---- risk-off satellite level (the circuit-breaker cuts to a level below the plan target) -------------------
     TARGETS_55 = {"core": 0.40, "satellite": 0.55, "defensive": 0.05}
@@ -2252,12 +2313,16 @@ class TestCrashProtectionUpgrade(EngineTestCase):
     def test_regime_line_mentions_the_risk_off_level(self):
         cfg = dict(self.allocation_cfg, targets=dict(self.TARGETS_55), risk_off_satellite_pct=0.20)
         with mock.patch.object(config, "ALLOCATION_CONFIG", cfg, create=True):
-            on = se.describe_tech_regime({"regime": se.REGIME_RISK_ON, "sma_months": 10, "pct_vs_sma": 2.6}, "active")
+            on = se.describe_tech_regime({"regime": se.REGIME_RISK_ON, "sma_months": 10, "pct_vs_sma": 2.6, "confirm_months": 2}, "active")
+            watch_line = se.describe_tech_regime({"regime": se.REGIME_RISK_WATCH, "sma_months": 10, "pct_vs_sma": -0.9, "confirm_months": 2, "consecutive_below_months": 1}, "active")
             off = se.describe_tech_regime({"regime": se.REGIME_RISK_OFF, "sma_months": 10, "pct_vs_sma": -1.0}, "active")
             adv = se.describe_tech_regime({"regime": se.REGIME_RISK_OFF, "sma_months": 10, "pct_vs_sma": -1.0}, "advisory")
         self.assertIn("cut to 20%", on)
+        self.assertIn("2 consecutive month-ends", on)
+        self.assertIn("WATCH (Month 1/2", watch_line)
+        self.assertIn("no emergency sells yet", watch_line)
         self.assertIn("cut to 20% of the household", off)
-        self.assertIn("new money waits in cash", off)
+        self.assertIn("new satellite money waits in cash", off)
         self.assertIn("no new tech/semiconductor buys", adv)
         with mock.patch.object(config, "ALLOCATION_CONFIG", dict(self.allocation_cfg), create=True):
             legacy = se.describe_tech_regime({"regime": se.REGIME_RISK_OFF, "sma_months": 10, "pct_vs_sma": -1.0}, "active")

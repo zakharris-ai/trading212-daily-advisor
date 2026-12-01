@@ -161,16 +161,25 @@ class CircuitBreakerTests(unittest.TestCase):
         self.assertLess(r["trip_distance_pct"], 0)
 
     def test_event_text_names_the_check_date_level_and_action(self):
-        regime = {"regime": "RISK_ON", "proxy": "CNX1.L", "trip_level": 120329.0, "latest_close": 122120.0,
-                  "trip_distance_pct": -1.5}
+        regime_1m = {"regime": "RISK_ON", "proxy": "CNX1.L", "trip_level": 120329.0, "latest_close": 122120.0,
+                     "trip_distance_pct": -1.5, "confirm_months": 1}
         with mock.patch.object(config, "ALLOCATION_CONFIG", dict(ALLOC_55_20), create=True):
-            ev = ec.circuit_breaker_event(MON_2_NOV, regime)
+            ev = ec.circuit_breaker_event(MON_2_NOV, regime_1m)
         self.assertEqual(ev["date"], "2026-11-30")
         self.assertEqual(ev["impact"], "high")                 # within 3% of tripping
         self.assertIn("120,329", ev["what_to_do"])
         self.assertIn("Tue 1 Dec email", ev["what_to_do"])
         self.assertIn("cut satellites to 20%", ev["what_to_do"])
         self.assertIn("It is close", ev["why"])
+        regime_watch = {"regime": "RISK_WATCH", "proxy": "CNX1.L", "trip_level": 121740.0, "latest_close": 119340.0,
+                        "trip_distance_pct": 2.0, "confirm_months": 2, "consecutive_below_months": 1}
+        with mock.patch.object(config, "ALLOCATION_CONFIG", dict(ALLOC_55_20), create=True):
+            ev_on2 = ec.circuit_breaker_event(MON_2_NOV, dict(regime_1m, confirm_months=2))
+            ev_w = ec.circuit_breaker_event(date(2026, 12, 1), regime_watch)
+        self.assertIn("Month 1 WATCH", ev_on2["what_to_do"])
+        self.assertEqual(ev_w["impact"], "high")
+        self.assertIn("WATCH (Month 1/2", ev_w["what_to_do"])
+        self.assertIn("cut satellites to 20%", ev_w["what_to_do"])
         self.assertIsNone(ec.circuit_breaker_event(MON_2_NOV, {"regime": "UNKNOWN"}))
 
 

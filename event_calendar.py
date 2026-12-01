@@ -301,10 +301,10 @@ def _breaker_cut_text() -> str:
 
 
 def circuit_breaker_event(as_of: date, tech_regime: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """The next month-end circuit-breaker check, with the Nasdaq-100 level that would flip it (when known)."""
+    """The next month-end circuit-breaker check, with the Nasdaq-100 level that would flip/confirm it (when known)."""
     r = tech_regime if isinstance(tech_regime, dict) else {}
     state = r.get("regime")
-    if state not in ("RISK_ON", "RISK_OFF"):
+    if state not in ("RISK_ON", "RISK_WATCH", "RISK_OFF"):
         return None
     check = _last_london_business_day(as_of.year, as_of.month)
     if check < as_of:  # pragma: no cover - as_of is never after the month's last business day in practice
@@ -320,30 +320,45 @@ def circuit_breaker_event(as_of: date, tech_regime: Optional[Dict[str, Any]]) ->
     trip = r.get("trip_level")
     latest = r.get("latest_close")
     dist = r.get("trip_distance_pct")
+    req = max(1, int(r.get("confirm_months") or 2))
+    streak = int(r.get("consecutive_below_months") or r.get("months_in_regime") or 1)
     cut = _breaker_cut_text()
     level_txt = ""
     if trip and latest and dist is not None:
         fmt = (lambda v: f"{v:,.0f}") if max(trip, latest) >= 1000 else (lambda v: f"{v:,.2f}")
-        if state == "RISK_ON" and dist > 0:
+        if state in ("RISK_ON", "RISK_WATCH") and dist > 0:
             level_txt = (f" (about {fmt(trip)} on {proxy}; it is already {dist:.1f}% below that, at "
                          f"{fmt(latest)})")
         else:
             level_txt = f" (about {fmt(trip)} on {proxy}, {dist:+.1f}% from the latest close of {fmt(latest)})"
-    if state == "RISK_ON":
-        what = (f"Nothing now. If the Nasdaq-100 closes {day_label(check, as_of)} below its 10-month average"
-                f"{level_txt}, the {day_label(next_email, as_of)} email will tell you to {cut or 'act'}.")
+    if state == "RISK_WATCH":
+        what = (f"WATCH (Month {streak}/{req} below trend — no sells yet). If the Nasdaq-100 closes "
+                f"{day_label(check, as_of)} STILL below its 10-month average{level_txt}, the "
+                f"{day_label(next_email, as_of)} email will tell you to {cut or 'act'}. Closing back above clears it.")
+        impact = "high"
+    elif state == "RISK_ON":
+        if req >= 2:
+            what = (f"Nothing now. If the Nasdaq-100 closes {day_label(check, as_of)} below its 10-month average"
+                    f"{level_txt}, it enters Month 1 WATCH (no emergency sells until {req} consecutive month-ends below).")
+        else:
+            what = (f"Nothing now. If the Nasdaq-100 closes {day_label(check, as_of)} below its 10-month average"
+                    f"{level_txt}, the {day_label(next_email, as_of)} email will tell you to {cut or 'act'}.")
         impact = "high" if dist is not None and dist > -3.0 else "medium"
     else:
         what = (f"The breaker is ON. If the Nasdaq-100 closes {day_label(check, as_of)} back above its 10-month "
                 f"average{level_txt}, it switches off and the cash is reinvested by the normal buy rules.")
         impact = "high"
     why = "The only scheduled moment the plan can switch to crash-protection mode; intra-month swings don't count."
-    if state == "RISK_ON" and dist is not None and dist > 0:
-        why += (f" It is below the line today: if it stays there until the {day_label(check, as_of)} close, that "
-                f"email will contain large sell instructions.")
+    if state == "RISK_WATCH":
+        why += (f" Already {streak} month below trend: a second consecutive close below on {day_label(check, as_of)} "
+                f"confirms the downturn and triggers large sell instructions on {day_label(next_email, as_of)}.")
+    elif state == "RISK_ON" and dist is not None and dist > 0:
+        why += (f" It is below the line today: if it stays there until the {day_label(check, as_of)} close, "
+                + (f"it enters Month 1 WATCH (confirmed only if the following month also closes below)."
+                   if req >= 2 else "that email will contain large sell instructions."))
     elif state == "RISK_ON" and dist is not None and dist > -3.0:
-        why += (f" It is close: a fall of about {abs(dist):.1f}% by {day_label(check, as_of)} would trip it, and that "
-                f"email would then contain large sell instructions.")
+        why += (f" It is close: a fall of about {abs(dist):.1f}% by {day_label(check, as_of)} would "
+                + (f"put it on Month 1 WATCH." if req >= 2 else "trip it, and that email would then contain large sell instructions."))
     return {
         "date": check.isoformat(), "kind": "plan", "title": "Tech circuit-breaker check (month-end close)",
         "impact": impact, "time_uk": "16:30", "what_to_do": what,

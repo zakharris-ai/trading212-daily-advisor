@@ -406,13 +406,17 @@ REBALANCE_CONFIG = {
 
 # Household target mix and rebalancing defaults. Edit these (not the workflow) to change them in GitHub Actions.
 # Evidence for the options (survivorship-free household study, GBP, after costs, 1991-2026; README "Crash study"):
-# a static 75/20/5 mix returned ~10.7%/yr with a -54% worst fall; 40/55/5 with the circuit-breaker 'active' and
-# DEFAULT_RISK_OFF_SATELLITE_PCT = 0.20 returned ~12.2%/yr with a -45% worst fall (tech-heavy satellites).
+# a static 75/20/5 mix returned ~10.7%/yr with a -54% worst fall; 40/55/5 with the circuit-breaker 'active',
+# DEFAULT_RISK_OFF_SATELLITE_PCT = 0.20 and 2-month confirmation returned ~12.7%/yr with a -45% worst fall
+# (~40% fewer Nasdaq-100 whipsaws than 1-month confirmation).
 DEFAULT_ALLOCATION_TARGETS: Dict[str, float] = {"core": 0.75, "satellite": 0.20, "defensive": 0.05}
 DEFAULT_REBALANCE_POLICY = "advisory"
 # Satellite level the circuit-breaker cuts to while the tech trend is down (None = the satellite target, i.e. trim only
 # the excess over plan)
 DEFAULT_RISK_OFF_SATELLITE_PCT: Optional[float] = None
+# Consecutive completed month-end closes below the N-month average required to trigger RISK_OFF (default 2: Month 1
+# below enters RISK_WATCH, blocking new tech buys without firing emergency sells)
+DEFAULT_REGIME_CONFIRM_MONTHS: int = 2
 
 
 def _build_allocation_config() -> Dict[str, Any]:
@@ -445,11 +449,11 @@ def _build_allocation_config() -> Dict[str, Any]:
 
     gold_share = min(1.0, max(0.0, _safe_float(os.getenv("DEFENSIVE_GOLD_SHARE"), 1.0)))
 
-    # Rebalancing policy (evidence: survivorship-free 1928-2026 household study, Nov 2026):
-    #   "advisory" (default): the tech crash circuit-breaker blocks new tech/semiconductor satellite buys while the
-    #       Nasdaq-100 trend is down, and the glide-path / circuit-breaker trims are computed and SHOWN, never ordered.
-    #   "active": those trims become real sell orders (ISA accounts only) and, while the tech trend is down, new money
-    #       for core/satellites waits in cash (it earns interest) until the trend recovers.
+    # Rebalancing policy (evidence: survivorship-free 1928-2026 household study, upgraded v5 Dec 2026):
+    #   "advisory" (default): the tech crash circuit-breaker blocks new tech/semiconductor satellite buys while on
+    #       watch/down, and the glide-path / circuit-breaker trims are computed and SHOWN, never ordered.
+    #   "active": those trims become real sell orders (ISA accounts only) and, while confirmed RISK_OFF, new satellite
+    #       money waits in cash (earning interest) until the trend recovers; core global index continues investing.
     #   "off": legacy behaviour (no regime gating, no trims).
     policy = (os.getenv("REBALANCE_POLICY") or DEFAULT_REBALANCE_POLICY).strip().lower()
     if policy not in ("off", "advisory", "active"):
@@ -499,6 +503,8 @@ def _build_allocation_config() -> Dict[str, Any]:
         "glide_count_outside": count_outside,
         # Tech crash circuit-breaker: Nasdaq-100 month-end close vs its N-month simple moving average
         "regime_sma_months": max(3, _safe_int(os.getenv("REGIME_SMA_MONTHS"), 10)),
+        # Consecutive month-ends below the N-month average required to fire RISK_OFF (default 2: cuts ~40% of whipsaws)
+        "regime_confirm_months": max(1, min(6, _safe_int(os.getenv("REGIME_CONFIRM_MONTHS"), DEFAULT_REGIME_CONFIRM_MONTHS))),
         # While the circuit-breaker is on, satellites are cut to this share of the household (None = the target);
         # the cash is reinvested through the normal new-money rules once the trend recovers
         "risk_off_satellite_pct": risk_off_floor,
@@ -526,7 +532,7 @@ BIG_TECH_LOOKTHROUGH: Dict[str, float] = {
 }
 
 # --- MODEL VERSION (stamped on every recommendation-ledger record and snapshot) ---
-MODEL_VERSION = "2026.11.01-evidence-v4"
+MODEL_VERSION = "2026.12.01-evidence-v5"
 
 # --- OPTIONAL EXCLUDED TICKERS ---
 # Set EXCLUDED_TICKERS="TSLA,COIN" in .env if you want the engine to never buy specific tickers.

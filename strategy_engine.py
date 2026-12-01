@@ -436,6 +436,7 @@ def _allocation_cfg() -> Dict[str, Any]:
         "glide_fraction": min(1.0, max(0.05, _num(raw.get("glide_fraction"), 0.25))),
         "glide_count_outside": bool(raw.get("glide_count_outside", False)),
         "regime_sma_months": max(3, int(_num(raw.get("regime_sma_months"), 10))),
+        "regime_confirm_months": max(1, min(6, int(_num(raw.get("regime_confirm_months"), 2)))),
         # Satellite share the circuit-breaker cuts to while the tech trend is down (None = the satellite target)
         "risk_off_satellite_pct": floor,
     }
@@ -3465,9 +3466,11 @@ def compute_crash_scenarios(
         acfg = _allocation_cfg()
         floor = acfg.get("risk_off_satellite_pct")
         if acfg["rebalance_policy"] != "off" and floor is not None and floor < acfg["targets"][BUCKET_SATELLITE] - 1e-9:
+            cm = max(1, int(acfg.get("regime_confirm_months", 2)))
+            when_txt = f"{cm} consecutive month-ends" if cm >= 2 else "the first month-end"
             note += (
                 f" Replays are buy-and-hold: they ignore the tech circuit-breaker, which cuts satellites to "
-                f"{floor * 100.0:.0f}% after the first month-end below the Nasdaq-100's 10-month average."
+                f"{floor * 100.0:.0f}% after {when_txt} below the Nasdaq-100's 10-month average."
             )
     except Exception:  # pragma: no cover - the note is informational only
         pass
@@ -3487,6 +3490,7 @@ def compute_crash_scenarios(
 # Tech crash circuit-breaker: Nasdaq-100 trend on completed month-end closes (GBP line first, then fallbacks)
 TECH_REGIME_PROXIES: Tuple[str, ...] = ("CNX1.L", "CNDX.L", "QQQ")
 REGIME_RISK_ON = "RISK_ON"
+REGIME_RISK_WATCH = "RISK_WATCH"
 REGIME_RISK_OFF = "RISK_OFF"
 REGIME_UNKNOWN = "UNKNOWN"
 _CACHED_TECH_REGIME: Dict[str, Dict[str, Any]] = {}
@@ -3497,17 +3501,26 @@ def tech_regime_from_closes(
     as_of: Optional[date] = None,
     sma_months: int = 10,
     proxy: str = "",
+    confirm_months: int = 2,
 ) -> Dict[str, Any]:
-    """Classifies the tech trend from daily closes: RISK_ON when the last COMPLETED month-end close is above its
-    `sma_months`-month simple moving average of month-end closes, RISK_OFF when below, UNKNOWN without enough data.
+    """Classifies the tech trend from completed month-end closes vs their `sma_months`-month simple moving average.
+
+    - RISK_ON: latest completed month-end closed above the moving average.
+    - RISK_WATCH: 1..confirm_months-1 consecutive completed month-ends below the average (blocks new tech buys,
+      shows a warning, but does NOT fire emergency satellite liquidations — filters ~40% of 1-month whipsaws).
+    - RISK_OFF: at least `confirm_months` consecutive completed month-ends below the average (confirmed downtrend;
+      fires the satellite circuit-breaker until a month closes back above the average).
+    - UNKNOWN: insufficient history.
 
     Only completed months count (the month containing `as_of` is dropped), so the signal changes at most once a
-    month and never on intra-month noise. months_in_regime counts consecutive month-ends on the current side.
+    month and never on intra-month noise.
     """
+    req = max(1, int(confirm_months))
     out: Dict[str, Any] = {
-        "regime": REGIME_UNKNOWN, "proxy": proxy, "sma_months": int(sma_months), "as_of_month_end": None,
-        "close": None, "sma": None, "pct_vs_sma": None, "months_in_regime": 0,
-        # Level the CURRENT month must close below (RISK_ON) / above (RISK_OFF) to flip the signal at month-end:
+        "regime": REGIME_UNKNOWN, "proxy": proxy, "sma_months": int(sma_months), "confirm_months": req,
+        "as_of_month_end": None, "close": None, "sma": None, "pct_vs_sma": None,
+        "months_in_regime": 0, "consecutive_below_months": 0,
+        # Level the CURRENT month must close below (RISK_ON / RISK_WATCH) / above (RISK_OFF) to flip/confirm at month-end:
         # close_t < (sum of the last n-1 month-ends + close_t) / n  <=>  close_t < mean(last n-1 month-ends)
         "trip_level": None, "latest_close": None, "latest_close_date": None, "trip_distance_pct": None,
     }
@@ -3540,13 +3553,20 @@ def tech_regime_from_closes(
     sma = me.rolling(n).mean()
     above = (me > sma).where(sma.notna())
     last_close, last_sma = float(me.iloc[-1]), float(sma.iloc[-1])
-    regime = REGIME_RISK_ON if last_close > last_sma else REGIME_RISK_OFF
+    is_above = last_close > last_sma
     streak = 0
     for flag in reversed(above.dropna().tolist()):
-        if bool(flag) == (regime == REGIME_RISK_ON):
+        if bool(flag) == is_above:
             streak += 1
         else:
             break
+    below_streak = 0 if is_above else streak
+    if is_above:
+        regime = REGIME_RISK_ON
+    elif below_streak >= req:
+        regime = REGIME_RISK_OFF
+    else:
+        regime = REGIME_RISK_WATCH
     out.update({
         "regime": regime,
         "as_of_month_end": me.index[-1].date().isoformat(),
@@ -3554,6 +3574,7 @@ def tech_regime_from_closes(
         "sma": round(last_sma, 4),
         "pct_vs_sma": round((last_close / last_sma - 1.0) * 100.0, 1) if last_sma > 0 else None,
         "months_in_regime": streak,
+        "consecutive_below_months": below_streak,
     })
     if n >= 2 and len(me) >= n - 1 and not upto.empty:
         trip = float(me.iloc[-(n - 1):].mean())
@@ -3567,22 +3588,28 @@ def tech_regime_from_closes(
     return out
 
 
-def compute_tech_regime(as_of: Optional[date] = None, sma_months: Optional[int] = None) -> Dict[str, Any]:
+def compute_tech_regime(
+    as_of: Optional[date] = None,
+    sma_months: Optional[int] = None,
+    confirm_months: Optional[int] = None,
+) -> Dict[str, Any]:
     """Live tech crash circuit-breaker signal (Nasdaq-100 vs its 10-month average), cached per process.
 
     Tries the GBP-quoted Nasdaq-100 line first (CNX1.L), then CNDX.L and QQQ. Returns REGIME_UNKNOWN when no proxy
     has enough history; callers then never trigger trims from it.
     """
-    n = int(sma_months or _allocation_cfg()["regime_sma_months"])
-    key = f"{as_of}|{n}"
+    acfg = _allocation_cfg()
+    n = int(sma_months or acfg["regime_sma_months"])
+    req = max(1, int(confirm_months if confirm_months is not None else acfg["regime_confirm_months"]))
+    key = f"{as_of}|{n}|{req}"
     if key in _CACHED_TECH_REGIME:
         return dict(_CACHED_TECH_REGIME[key])
-    result: Dict[str, Any] = tech_regime_from_closes(None, as_of, n)
+    result: Dict[str, Any] = tech_regime_from_closes(None, as_of, n, confirm_months=req)
     for proxy in TECH_REGIME_PROXIES:
         try:
             hist = yf.Ticker(proxy).history(period="2y", interval="1d", auto_adjust=True)
             closes = hist["Close"] if hist is not None and not hist.empty else None
-            candidate = tech_regime_from_closes(closes, as_of, n, proxy=proxy)
+            candidate = tech_regime_from_closes(closes, as_of, n, proxy=proxy, confirm_months=req)
         except Exception as e:  # network / parsing failure: try the next proxy
             logger.warning("Tech regime proxy %s unavailable: %s", proxy, e)
             continue
@@ -3600,6 +3627,8 @@ def describe_tech_regime(regime: Optional[Dict[str, Any]], policy: str = "adviso
     r = regime if isinstance(regime, dict) else {}
     state = r.get("regime")
     n = int(_num(r.get("sma_months"), 10))
+    req = max(1, int(_num(r.get("confirm_months"), 2)))
+    streak = int(_num(r.get("consecutive_below_months"), _num(r.get("months_in_regime"), 1)))
     pct = _num(r.get("pct_vs_sma"), None)
     when = r.get("as_of_month_end") or "last month-end"
     pct_txt = f"{pct:+.1f}% vs its {n}-month average" if pct is not None else f"vs its {n}-month average"
@@ -3611,9 +3640,17 @@ def describe_tech_regime(regime: Optional[Dict[str, Any]], policy: str = "adviso
         floor_pct = None
     if state == REGIME_RISK_ON:
         then_txt = f" (satellites would then be cut to {floor_pct:.0f}%)" if floor_pct is not None and policy != "off" else ""
+        cond_txt = f"{req} consecutive month-ends end below that average" if req >= 2 else "a month ends below that average"
         return (
             f"🟢 Tech trend UP (circuit-breaker off): Nasdaq-100 closed {when} {pct_txt}. "
-            f"It trips if a month ends below that average{then_txt}."
+            f"It trips if {cond_txt}{then_txt}."
+        )
+    if state == REGIME_RISK_WATCH:
+        then_txt = f" (satellites would then be cut to {floor_pct:.0f}%)" if floor_pct is not None and policy != "off" else ""
+        return (
+            f"🟡 Tech trend WATCH (Month {streak}/{req} below average — circuit-breaker NOT tripped): "
+            f"Nasdaq-100 closed {when} {pct_txt}. New tech/semiconductor buys are paused; no emergency sells yet. "
+            f"It trips only if next month-end ALSO closes below that average{then_txt}."
         )
     if state == REGIME_RISK_OFF:
         trim_txt = (
@@ -3621,7 +3658,7 @@ def describe_tech_regime(regime: Optional[Dict[str, Any]], policy: str = "adviso
             else "satellites above plan are trimmed to cash"
         )
         action = (
-            f"{trim_txt} and new money waits in cash"
+            f"{trim_txt} and new satellite money waits in cash (core global index continues investing)"
             if policy == "active"
             else f"no new tech/semiconductor buys; recommended: {trim_txt}"
         )
@@ -4300,15 +4337,18 @@ def build_glide_path_trims(
             score += 1.0
             factors.append("thematic fund overlapping single stocks you already own")
         score += min(1.0, val / max(1.0, acc_sat))
-        ranked.append((score, val, pos, px, sleeve, factors))
-    ranked.sort(key=lambda r: (r[0], r[1]), reverse=True)
+        # During a confirmed tech circuit-breaker, tech/semiconductor satellites always rank ahead of non-tech
+        # compounders (e.g. payments/healthcare) so a tech crash signal never sells non-tech before tech.
+        tech_tier = 1 if (risk_off and sleeve in ("tech", "semis")) else 0
+        ranked.append((tech_tier, score, val, pos, px, sleeve, factors))
+    ranked.sort(key=lambda r: (r[0], r[1], r[2]), reverse=True)
 
     active = policy == "active" and wrapper == "ISA" and not data_degraded
     result["active"] = active
     kind = "circuit_breaker" if risk_off else "glide_rebalance"
     action = (("TRIM (TECH CIRCUIT-BREAKER — TO CASH)" if cut_to_floor else "TRIM (TECH CIRCUIT-BREAKER — BACK TO PLAN)")
               if risk_off else "TRIM (GLIDE PATH — BACK TO PLAN)")
-    for score, val, pos, px, sleeve, factors in ranked:
+    for _tech_tier, score, val, pos, px, sleeve, factors in ranked:
         if remaining < min_order:
             break
         # Glide steps trim at most half of any one position per month (spreads the de-risking across names);
@@ -4973,20 +5013,20 @@ def build_rebalancing_plan(
             if b != largest_bucket and 0.0 < bucket_budget[b] < min_ord_gbp:
                 bucket_budget[largest_bucket] += bucket_budget[b]
                 bucket_budget[b] = 0.0
-    # Tech crash circuit-breaker ('active' policy): while the Nasdaq-100 is below its 10-month average, new money for
-    # core and satellites waits in cash (earning interest) and is invested on the first buy day after the trend recovers
+    # Tech crash circuit-breaker ('active' policy): while confirmed RISK_OFF (Nasdaq-100 below its 10-month average),
+    # new money for satellites waits in cash (earning interest) until the trend recovers. Core global index (VWRP.L)
+    # continues investing up to its target, matching the survivorship-free backtest (timing the core cost ~0.8 pp/yr).
     regime_notes: List[str] = []
     if (
         ((glide or {}).get("regime") or {}).get("regime") == REGIME_RISK_OFF
         and (glide or {}).get("policy") == "active"
-        and (bucket_budget[BUCKET_CORE] > 0 or bucket_budget[BUCKET_SATELLITE] > 0)
+        and bucket_budget[BUCKET_SATELLITE] > 0
     ):
-        parked = bucket_budget[BUCKET_CORE] + bucket_budget[BUCKET_SATELLITE]
-        bucket_budget[BUCKET_CORE] = 0.0
+        parked = bucket_budget[BUCKET_SATELLITE]
         bucket_budget[BUCKET_SATELLITE] = 0.0
         regime_notes.append(
-            f"Tech crash circuit-breaker on: £{parked:,.0f} of new money for core/satellites waits in cash until the "
-            "Nasdaq-100 closes a month back above its 10-month average."
+            f"Tech crash circuit-breaker on: £{parked:,.0f} of new satellite money waits in cash until the "
+            "Nasdaq-100 closes a month back above its 10-month average (core global index continues investing)."
         )
     planned_bucket_budget = {b: round(bucket_budget[b], 2) for b in BUCKETS}
 
@@ -5204,9 +5244,9 @@ def build_rebalancing_plan(
         scored_candidates.append(dict(pos))
         seen_tickers.add(t)
 
-    # Tech crash circuit-breaker: while the Nasdaq-100 trend is down, no new tech / semiconductor satellite buys
+    # Tech crash circuit-breaker: while the Nasdaq-100 trend is on watch or down, no new tech / semiconductor satellite buys
     regime_state = ((glide or {}).get("regime") or {}).get("regime")
-    if regime_state == REGIME_RISK_OFF and (glide or {}).get("policy") != "off":
+    if regime_state in (REGIME_RISK_OFF, REGIME_RISK_WATCH) and (glide or {}).get("policy") != "off":
         kept = []
         for cand in scored_candidates:
             c_sleeve = crash_sleeve(

@@ -250,7 +250,7 @@ def breaker_alerts(regime: Optional[Dict[str, Any]], now: datetime, cut_text: st
                     "the cash is reinvested by the normal buy rules once the trend recovers.",
         })
         return alerts
-    if state != "RISK_ON":
+    if state not in ("RISK_ON", "RISK_WATCH"):
         return alerts
     trip, latest, dist = r.get("trip_level"), r.get("latest_close"), r.get("trip_distance_pct")
     if not trip or not latest or dist is None:
@@ -261,23 +261,27 @@ def breaker_alerts(regime: Optional[Dict[str, Any]], now: datetime, cut_text: st
     except Exception:  # pragma: no cover
         check, day_label = None, (lambda d, a: str(d))
     proxy = r.get("proxy") or "Nasdaq-100"
+    req = max(1, int(_num(r.get("confirm_months"), 2)))
+    is_watch = state == "RISK_WATCH"
+    would_trip = is_watch or req <= 1
     fmt = (lambda v: f"{v:,.0f}") if max(trip, latest) >= 1000 else (lambda v: f"{v:,.2f}")
     if check and today == check and (now.hour, now.minute) >= (14, 0) and abs(dist) <= 3.0:
         alerts.append({
             "key": f"breaker_decides|{today.isoformat()}", "level": "warning",
-            "title": "Today's close decides the tech circuit-breaker",
+            "title": "Today's close decides the tech circuit-breaker" + (" (Month 2 confirmation)" if is_watch else ""),
             "lines": [
-                f"{proxy} is at {fmt(latest)}; it trips if it closes below {fmt(trip)} today "
+                f"{proxy} is at {fmt(latest)}; it {'trips' if would_trip else 'enters Month 1 watch'} if it closes below {fmt(trip)} today "
                 f"({'already below' if dist > 0 else f'{abs(dist):.1f}% above'}).",
-                f"If it trips, tomorrow's email will tell you to {cut_text or 'trim satellites above plan'}. "
-                "Nothing to do before the close.",
+                (f"If it trips, tomorrow's email will tell you to {cut_text or 'trim satellites above plan'}. "
+                 if would_trip else "No emergency sells tomorrow even if below (requires 2 consecutive month-ends below). ")
+                + "Nothing to do before the close.",
             ],
             "note": "Only the month-end close counts; that is the rule that was tested.",
         })
-    elif dist > 0:
+    elif dist > 0 and would_trip:
         alerts.append({
             "key": f"breaker_below|{today.isoformat()}", "level": "warning",
-            "title": "Nasdaq-100 is below the circuit-breaker level (no action yet)",
+            "title": "Nasdaq-100 is below the circuit-breaker level (no action yet)" + (" — Month 2 watch" if is_watch else ""),
             "lines": [
                 f"{proxy} is at {fmt(latest)}, {dist:.1f}% below the level ({fmt(trip)}) that would trip the "
                 f"circuit-breaker at the month-end close"

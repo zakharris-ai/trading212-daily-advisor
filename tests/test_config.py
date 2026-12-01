@@ -247,7 +247,7 @@ class AllocationConfigTests(unittest.TestCase):
     ENV_KEYS = ("TARGET_CORE_PCT", "TARGET_SATELLITE_PCT", "TARGET_DEFENSIVE_PCT", "DEFENSIVE_GOLD_SHARE",
                 "BUY_CADENCE", "BIG_TECH_CAP_PCT", "ALLOCATION_BAND_PP", "SATELLITE_MAX_SINGLE_PCT",
                 "OFF_CYCLE_MIN_DEPLOY_GBP", "CORE_BUY_TICKER", "GOLD_BUY_TICKER", "SHORT_GILT_BUY_TICKER",
-                "REBALANCE_POLICY", "RISK_OFF_SATELLITE_PCT", "GLIDE_FRACTION")
+                "REBALANCE_POLICY", "RISK_OFF_SATELLITE_PCT", "GLIDE_FRACTION", "REGIME_CONFIRM_MONTHS")
 
     def _build(self, **env):
         clean = {k: v for k, v in os.environ.items() if k not in self.ENV_KEYS}
@@ -303,6 +303,10 @@ class AllocationConfigTests(unittest.TestCase):
         self.assertIn(config.DEFAULT_REBALANCE_POLICY, ("off", "advisory", "active"))
         floor = config.DEFAULT_RISK_OFF_SATELLITE_PCT
         self.assertTrue(floor is None or 0.0 <= floor <= config.DEFAULT_ALLOCATION_TARGETS["satellite"])
+        self.assertEqual(config.DEFAULT_REGIME_CONFIRM_MONTHS, 2)
+        self.assertEqual(self._build(REGIME_CONFIRM_MONTHS="true")["regime_confirm_months"], 2)
+        self.assertEqual(self._build(REGIME_CONFIRM_MONTHS="1")["regime_confirm_months"], 1)
+        self.assertEqual(self._build(REGIME_CONFIRM_MONTHS="0")["regime_confirm_months"], 1)
 
     def test_rebalance_policy_and_risk_off_level_are_parsed_safely(self):
         cfg = self._build(REBALANCE_POLICY="true", RISK_OFF_SATELLITE_PCT="true")
