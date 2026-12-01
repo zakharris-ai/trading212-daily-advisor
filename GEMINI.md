@@ -27,3 +27,12 @@
 - **Live Cash Balance is Authoritative**: Never treat `free_cash == 0.0` as an API failure or trigger for fallback values. When an investor is 100% invested, £0.00 uninvested cash is the accurate ground truth.
 - **Strict Fallback Isolation**: `manual_cash` overrides are ONLY engaged when the broker API endpoint completely fails to return a response (`raw_cash is None` or missing `"free"` key). In all cases, default fallback cash is `0.0`.
 - **Protected Cash Reserve Guarantee**: Never recommend BUY orders unless uninvested liquid cash exceeds the configured `MIN_CASH_RESERVE_GBP` PLUS the minimum deployment threshold. If cash is below the ring-fenced reserve or £0.00, the rebalancing engine outputs `ALL SET — SIT BACK & RELAX`.
+
+## 5. Strategy v5 & Backtest-Code Alignment Invariants
+- **2-Month Circuit-Breaker Confirmation**: Maintain `DEFAULT_REGIME_CONFIRM_MONTHS = 2` (configured via `REGIME_CONFIRM_MONTHS` in `config.py`). A single completed month-end close below the 10-month SMA MUST enter `REGIME_RISK_WATCH` (freeze new tech/semiconductor satellite buys, display watch warning, emit zero emergency sells). Only **2 consecutive completed month-ends below** trigger `REGIME_RISK_OFF`, which clears on the first completed month-end close back above the 10-month SMA.
+- **Never Market-Time Core (`BUCKET_CORE`)**: During `REGIME_RISK_OFF`, only new `BUCKET_SATELLITE` inflows park in cash; `BUCKET_CORE` (`VWRP.L`) MUST continue deploying up to its target weight. Never allow `strategy_engine.py` and the survivorship-free backtest (`scripts/backtest.py` / `scripts/crash_study.py`) to diverge on regime or allocation rules.
+- **Tech-First Circuit-Breaker Sell Priority**: During confirmed `REGIME_RISK_OFF` trims, tech and semiconductor satellites (`sleeve in ("tech", "semis")`) MUST strictly outrank non-tech compounders regardless of single-name cap weight or position size.
+
+## 6. Action-State Cleanup & Runtime Hygiene
+- **Clear Stale Intraday Action State**: Whenever strategy logic or sell signals change, inspect and clear any superseded orders in `data/latest_actions.json` so `watch.py` (`intraday_watch.yml`) stops emailing stale execution reminders.
+- **Python 3.9 Compatibility & Full `unittest` Gate**: Maintain Python 3.9 syntax compatibility (avoid 3.10+ syntax and backslashes inside f-string `{...}` expressions). Run and pass the full `python3 -m unittest discover -s tests` suite before pushing.
